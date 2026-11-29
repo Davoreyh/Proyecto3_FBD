@@ -94,3 +94,33 @@ def listar_resenas(id: int, pagina: int = 1, tamano: int = 10, orden: str = "fec
     if not 0 < id < 2**63 or not 1 <= pagina < 2**31 or not 1 <= tamano <= 100:
         raise HTTPException(status_code=422, detail="ID o paginación inválidos")
     if orden not in ("fecha", "utilidad"):
+        raise HTTPException(status_code=422, detail="Ordena por fecha o utilidad")
+
+    filtro = {"conductor.id_est": id, "estado": "PUBLICADA"}
+    ordenamiento = [("fecha_creacion", -1), ("_id", -1)]
+    if orden == "utilidad":
+        ordenamiento.insert(0, ("utilidad", -1))
+
+    campos = {
+        "fecha_creacion": 1,
+        "calificacion": 1,
+        "comentario": 1,
+        "pasajero.nombre": 1,
+        "respuesta": 1,
+    }
+    try:
+        total = db.resenas.count_documents(filtro)
+        items = list(
+            db.resenas.find(filtro, campos)
+            .sort(ordenamiento)
+            .skip((pagina - 1) * tamano)
+            .limit(tamano)
+        )
+    except PyMongoError:
+        raise HTTPException(status_code=503, detail="No se pudieron consultar las reseñas")
+
+    for item in items:
+        item["_id"] = str(item["_id"])
+        item.setdefault("respuesta", None)
+
+    return {"items": items, "total": total, "pagina": pagina, "tamano": tamano}
