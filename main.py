@@ -215,3 +215,52 @@ def top_conductores(desde: date, hasta: date, zona: str = ""):
             status_code=503,
             detail="No se pudo consultar el top de conductores",
         )
+        
+# RFC2: evolución mensual de la reputación de un conductor
+@app.get("/conductores/{id}/evolucion")
+def evolucion_conductor(id: int, anio: int):
+    if id <= 0 or not 1 <= anio <= 9998:
+        raise HTTPException(status_code=422, detail="ID o año inválido")
+
+    # Las 05:00 UTC corresponden a la medianoche en Bogotá para este rango.
+    desde = datetime(anio, 1, 1, 5, tzinfo=timezone.utc)
+    hasta = datetime(anio + 1, 1, 1, 5, tzinfo=timezone.utc)
+
+    pipeline = [
+        {
+            "$match": {
+                "conductor.id_est": id,
+                "estado": "PUBLICADA",
+                "fecha_creacion": {"$gte": desde, "$lt": hasta},
+            }
+        },
+        {
+            "$group": {
+                "_id": {
+                    "$month": {
+                        "date": "$fecha_creacion",
+                        "timezone": "America/Bogota",
+                    }
+                },
+                "promedio": {"$avg": "$calificacion"},
+                "total_resenas": {"$sum": 1},
+            }
+        },
+        {"$sort": {"_id": 1}},
+        {
+            "$project": {
+                "_id": 0,
+                "mes": "$_id",
+                "promedio": {"$round": ["$promedio", 2]},
+                "total_resenas": 1,
+            }
+        },
+    ]
+
+    try:
+        return list(db.resenas.aggregate(pipeline))
+    except PyMongoError:
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo consultar la evolución del conductor",
+        )
