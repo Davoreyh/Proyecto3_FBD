@@ -1,7 +1,7 @@
 import os
 from datetime import datetime, timezone
 
-from fastapi import FastAPI, Header, HTTPException
+from fastapi import FastAPI, HTTPException
 from pymongo import MongoClient
 from pymongo.errors import DuplicateKeyError, OperationFailure, PyMongoError
 
@@ -24,17 +24,7 @@ def health():
 
 # RF1: APEX valida el viaje y sus participantes en Oracle antes de llamar.
 @app.post("/resenas", status_code=201)
-def crear_resena(
-    datos: dict,
-    x_api_key: str = Header(default=""),
-    x_actor_id: int = Header(default=0),
-):
-    clave = os.getenv("APEX_API_KEY")
-    if not clave:
-        raise HTTPException(status_code=503, detail="Escritura no configurada")
-    if x_api_key != clave:
-        raise HTTPException(status_code=401, detail="Credencial inválida")
-
+def crear_resena(datos: dict):
     try:
         viaje = datos["viaje"]
         conductor = datos["conductor"]
@@ -52,8 +42,8 @@ def crear_resena(
         if type(identificador) is not int or not 0 < identificador < 2**63:
             raise HTTPException(status_code=422, detail="Identificador inválido")
 
-    if x_actor_id != id_pasajero or id_pasajero == id_conductor:
-        raise HTTPException(status_code=403, detail="Pasajero sin permiso para reseñar")
+    if id_pasajero == id_conductor:
+        raise HTTPException(status_code=403, detail="El conductor y el pasajero deben ser distintos")
     if type(calificacion) is not int or not 1 <= calificacion <= 5:
         raise HTTPException(status_code=422, detail="La calificación debe ser un entero de 1 a 5")
     if not isinstance(comentario, str) or not 1 <= len(comentario.strip()) <= 1000:
@@ -75,6 +65,17 @@ def crear_resena(
     }
 
     try:
+        viaje_valido = db.viajes.find_one(
+            {
+                "_id": id_viaje,
+                "conductor.id_est": id_conductor,
+                "pasajeros": id_pasajero,
+                "fecha_fin": {"$type": "date"},
+            },
+            {"_id": 1},
+        )
+        if viaje_valido is None:
+            raise HTTPException(status_code=403, detail="Viaje completado no disponible para el pasajero")
         resultado = db.resenas.insert_one(documento)
     except DuplicateKeyError:
         raise HTTPException(status_code=409, detail="Ya existe una reseña para este viaje")
@@ -86,7 +87,6 @@ def crear_resena(
         raise HTTPException(status_code=503, detail="No se pudo guardar la reseña")
 
     return {"_id": str(resultado.inserted_id)}
-
 
 # RF4: consulta pública de reseñas.
 @app.get("/conductores/{id}/resenas")
