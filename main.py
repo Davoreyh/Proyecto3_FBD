@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException
 from pymongo import MongoClient
 from pymongo.errors import DuplicateKeyError, OperationFailure, PyMongoError
+from datetime import date, datetime, timezone
 
 app = FastAPI()
 client = MongoClient(
@@ -124,3 +125,93 @@ def listar_resenas(id: int, pagina: int = 1, tamano: int = 10, orden: str = "fec
         item.setdefault("respuesta", None)
 
     return {"items": items, "total": total, "pagina": pagina, "tamano": tamano}
+
+#------------------------------------------REQUERIMIENTOS FUNCIONALES DE CONSULTA----------------------------------------------
+
+# RFC1: top 10 de conductores por calificación
+@app.get("/reportes/top-conductores")
+def top_conductores(desde: date, hasta: date, zona: str = ""):
+    if hasta <= desde:
+        raise HTTPException(
+            status_code=422,
+            detail="La fecha hasta debe ser posterior a desde",
+        )
+
+    inicio = datetime(desde.year, desde.month, desde.day, tzinfo=timezone.utc)
+    fin = datetime(hasta.year, hasta.month, hasta.day, tzinfo=timezone.utc)
+
+    pipeline = [
+        {
+            "$match": {
+                "estado": "PUBLICADA",
+                "fecha_creacion": {"$gte": inicio, "$lt": fin},
+            }
+        },
+        {
+            "$group": {
+                "_id": "$conductor.id_est",
+                "nombre": {"$first": "$conductor.nombre"},
+                "promedio": {"$avg": "$calificacion"},
+                "total_resenas": {"$sum": 1},
+            }
+        },
+        {
+            "$lookup": {
+                "from": "usuarios",
+                "localField": "_id",
+                "foreignField": "_id",
+                "as": "u",
+            }
+        },
+        {"$unwind": "$u"},
+    ]
+
+    if zona.strip():
+        pipeline.append({"$match": {"u.zona_tarifaria": zona.strip()}})
+
+    pipeline.extend([
+        {"$sort": {"promedio": -1, "total_resenas": -1, "_id": 1}},
+        {"$limit": 10},
+        {
+            "$lookup": {
+                "from": "viajes",
+                "let": {"idConductor": "$_id"},
+                "pipeline": [
+                    {
+                        "$match": {
+                            "$expr": {
+                                "$and": [
+                                    {"$eq": ["$conductor.id_est", "$$idConductor"]},
+                                    {"$gte": ["$fecha_fin", inicio]},
+                                    {"$lt": ["$fecha_fin", fin]},
+                                ]
+                            }
+                        }
+                    },
+                    {"$count": "n"},
+                ],
+                "as": "v",
+            }
+        },
+        {
+            "$project": {
+                "_id": 0,
+                "id_conductor": "$_id",
+                "nombre": 1,
+                "zona": "$u.zona_tarifaria",
+                "promedio": {"$round": ["$promedio", 2]},
+                "total_resenas": 1,
+                "viajes_completados": {
+                    "$ifNull": [{"$arrayElemAt": ["$v.n", 0]}, 0]
+                },
+            }
+        },
+    ])
+
+    try:
+        return list(db.resenas.aggregate(pipeline))
+    except PyMongoError:
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo consultar el top de conductores",
+        )
