@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 from fastapi import FastAPI, HTTPException
 from pymongo import MongoClient
 from pymongo.errors import DuplicateKeyError, OperationFailure, PyMongoError
+from bson import ObjectId
 from datetime import date, datetime, timezone
 
 app = FastAPI()
@@ -89,6 +90,52 @@ def crear_resena(datos: dict):
 
     return {"_id": str(resultado.inserted_id)}
 
+# RF2: editar texto y calificación de una reseña
+
+@app.patch("/resenas/{id}")
+def editar_resena(id: str, datos: dict, id_pasajero: int):
+    validar_id_estudiante(id_pasajero)
+    calificacion = datos.get("calificacion")
+    validar_calificacion(calificacion)
+    comentario = validar_texto(datos.get("comentario"), 1000)
+
+    actualizar_resena(
+        id,
+        {
+            "pasajero.id_est": id_pasajero,
+            "estado": {"$ne": "ELIMINADA_CONDUCTOR"},
+        },
+        {
+            "$set": {
+                "calificacion": calificacion,
+                "comentario": comentario,
+                "fecha_actualizacion": datetime.now(timezone.utc),
+            }
+        },
+    )
+    return {"_id": id, "mensaje": "Reseña actualizada"}
+
+
+# RF3: eliminar una reseña propia
+
+@app.delete("/resenas/{id}")
+def eliminar_resena_pasajero(id: str, id_pasajero: int):
+    validar_id_estudiante(id_pasajero)
+    actualizar_resena(
+        id,
+        {"pasajero.id_est": id_pasajero, "estado": "PUBLICADA"},
+        {
+            "$set": {
+                "estado": "ELIMINADA_PASAJERO",
+                "eliminacion": {
+                    "eliminada_por": "PASAJERO",
+                    "fecha": datetime.now(timezone.utc),
+                },
+            }
+        },
+    )
+    return {"_id": id, "estado": "ELIMINADA_PASAJERO"}
+
 # RF4: consulta pública de reseñas.
 @app.get("/conductores/{id}/resenas")
 def listar_resenas(id: int, pagina: int = 1, tamano: int = 10, orden: str = "fecha"):
@@ -125,6 +172,240 @@ def listar_resenas(id: int, pagina: int = 1, tamano: int = 10, orden: str = "fec
         item.setdefault("respuesta", None)
 
     return {"items": items, "total": total, "pagina": pagina, "tamano": tamano}
+
+# RF5: historial de reseñas escritas por el pasajero
+
+@app.get("/pasajeros/{id}/historial-resenas")
+def historial_pasajero(id: int):
+    return consultar_historial("pasajero.id_est", id, "fecha")
+
+
+# RF6: calificar a un pasajero de un viaje completado
+
+@app.post("/calificaciones-pasajeros", status_code=201)
+def calificar_pasajero(datos: dict):
+    id_viaje = datos.get("id_viaje")
+    id_conductor = datos.get("id_conductor")
+    id_pasajero = datos.get("id_pasajero")
+    calificacion = datos.get("calificacion")
+    comentario = datos.get("comentario")
+
+    for identificador in (id_viaje, id_conductor, id_pasajero):
+        validar_id_estudiante(identificador)
+    validar_calificacion(calificacion)
+
+    if id_conductor == id_pasajero:
+        raise HTTPException(
+            status_code=422,
+            detail="El conductor y el pasajero deben ser distintos",
+        )
+    if comentario is not None:
+        comentario = validar_texto(comentario, 300)
+
+    try:
+        viaje = db.viajes.find_one({
+            "_id": id_viaje,
+            "conductor.id_est": id_conductor,
+            "pasajeros": id_pasajero,
+            "fecha_fin": {"$type": "date"},
+        })
+        if viaje is None:
+            raise HTTPException(
+                status_code=403,
+                detail="Viaje completado no disponible para estos participantes",
+            )
+
+        pasajero = db.usuarios.find_one(
+            {"_id": id_pasajero},
+            {"nombre": 1, "apellido": 1},
+        )
+        if pasajero is None:
+            raise HTTPException(status_code=404, detail="Pasajero no encontrado")
+
+        nombre_pasajero = pasajero["nombre"] + " " + pasajero["apellido"]
+        resultado = db.calificaciones_pasajeros.insert_one({
+            "viaje": {
+                "id_viaje": id_viaje,
+                "fecha_inicio": viaje["fecha_inicio"],
+            },
+            "conductor": viaje["conductor"],
+            "pasajero": {
+                "id_est": id_pasajero,
+                "nombre": nombre_pasajero,
+            },
+            "calificacion": calificacion,
+            "comentario": comentario,
+            "fecha_creacion": datetime.now(timezone.utc),
+        })
+    except DuplicateKeyError:
+        raise HTTPException(
+            status_code=409,
+            detail="Este pasajero ya fue calificado en ese viaje",
+        )
+    except PyMongoError:
+        raise HTTPException(status_code=503, detail="No se pudo guardar la calificación")
+
+    return {"_id": str(resultado.inserted_id)}
+
+
+@app.get("/pasajeros/{id}/calificaciones")
+def listar_calificaciones_pasajero(id: int):
+    validar_id_estudiante(id)
+    try:
+        calificaciones = list(
+            db.calificaciones_pasajeros.find(
+                {"pasajero.id_est": id},
+                {
+                    "conductor.nombre": 1,
+                    "calificacion": 1,
+                    "comentario": 1,
+                    "fecha_creacion": 1,
+                },
+            ).sort([("fecha_creacion", -1), ("_id", -1)])
+        )
+    except PyMongoError:
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudieron consultar las calificaciones",
+        )
+
+    for calificacion in calificaciones:
+        calificacion["_id"] = str(calificacion["_id"])
+
+    return calificaciones
+
+
+# RF7: agregar o editar la respuesta del conductor
+
+@app.put("/resenas/{id}/respuesta")
+def responder_resena(id: str, datos: dict, id_conductor: int):
+    validar_id_estudiante(id_conductor)
+    texto = validar_texto(datos.get("texto"), 1000)
+    ahora = datetime.now(timezone.utc)
+
+    actualizar_resena(
+        id,
+        {"conductor.id_est": id_conductor, "estado": "PUBLICADA"},
+        [
+            {
+                "$set": {
+                    "respuesta": {
+                        "texto": {"$literal": texto},
+                        "fecha_creacion": {
+                            "$ifNull": ["$respuesta.fecha_creacion", ahora]
+                        },
+                        "fecha_actualizacion": {
+                            "$cond": [
+                                {"$eq": [{"$type": "$respuesta"}, "object"]},
+                                ahora,
+                                None,
+                            ]
+                        },
+                    }
+                }
+            }
+        ],
+    )
+    return {"_id": id, "mensaje": "Respuesta guardada"}
+
+
+# RF8: retirar una reseña del perfil del conductor
+
+@app.delete("/resenas/{id}/moderacion")
+def eliminar_resena_conductor(id: str, id_conductor: int):
+    validar_id_estudiante(id_conductor)
+    actualizar_resena(
+        id,
+        {"conductor.id_est": id_conductor, "estado": "PUBLICADA"},
+        {
+            "$set": {
+                "estado": "ELIMINADA_CONDUCTOR",
+                "eliminacion": {
+                    "eliminada_por": "CONDUCTOR",
+                    "fecha": datetime.now(timezone.utc),
+                },
+            }
+        },
+    )
+    return {"_id": id, "estado": "ELIMINADA_CONDUCTOR"}
+
+
+# RF9: historial de reseñas recibidas por el conductor
+
+@app.get("/conductores/{id}/historial-resenas")
+def historial_conductor(id: int, orden: str = "fecha"):
+    if orden not in ("fecha", "calificacion"):
+        raise HTTPException(
+            status_code=422,
+            detail="El orden debe ser fecha o calificacion",
+        )
+
+    resenas = consultar_historial("conductor.id_est", id, orden)
+    for resena in resenas:
+        if resena["estado"] == "PUBLICADA" and resena.get("destacada"):
+            resena["estado_mostrado"] = "DESTACADA"
+        else:
+            resena["estado_mostrado"] = resena["estado"]
+
+    return resenas
+
+# Funciones compartidas por las operaciones de reseñas
+
+def validar_id_estudiante(id_est):
+    if type(id_est) is not int or not 0 < id_est < 2**63:
+        raise HTTPException(status_code=422, detail="ID inválido")
+
+
+def validar_calificacion(calificacion):
+    if type(calificacion) is not int or not 1 <= calificacion <= 5:
+        raise HTTPException(
+            status_code=422,
+            detail="La calificación debe ser un entero de 1 a 5",
+        )
+
+
+def validar_texto(texto, limite):
+    if not isinstance(texto, str) or not 1 <= len(texto.strip()) <= limite:
+        raise HTTPException(
+            status_code=422,
+            detail=f"El texto debe tener entre 1 y {limite} caracteres",
+        )
+    return texto.strip()
+
+
+def actualizar_resena(id, filtro, cambios):
+    if not ObjectId.is_valid(id):
+        raise HTTPException(status_code=422, detail="ID de reseña inválido")
+
+    filtro["_id"] = ObjectId(id)
+    try:
+        resultado = db.resenas.update_one(filtro, cambios)
+    except PyMongoError:
+        raise HTTPException(status_code=503, detail="No se pudo actualizar la reseña")
+
+    if resultado.matched_count == 0:
+        raise HTTPException(
+            status_code=404,
+            detail="No hay una reseña disponible para esta operación",
+        )
+
+
+def consultar_historial(campo, id, orden):
+    validar_id_estudiante(id)
+    ordenamiento = [("fecha_creacion", -1), ("_id", -1)]
+    if orden == "calificacion":
+        ordenamiento.insert(0, ("calificacion", -1))
+
+    try:
+        resenas = list(db.resenas.find({campo: id}).sort(ordenamiento))
+    except PyMongoError:
+        raise HTTPException(status_code=503, detail="No se pudo consultar el historial")
+
+    for resena in resenas:
+        resena["_id"] = str(resena["_id"])
+        resena["respondida"] = isinstance(resena.get("respuesta"), dict)
+
+    return resenas
 
 #------------------------------------------REQUERIMIENTOS FUNCIONALES DE CONSULTA----------------------------------------------
 
