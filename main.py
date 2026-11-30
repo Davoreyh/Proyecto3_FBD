@@ -264,3 +264,137 @@ def evolucion_conductor(id: int, anio: int):
             status_code=503,
             detail="No se pudo consultar la evolución del conductor",
         )
+
+
+#------------------------------------------REQUERIMIENTOS FUNCIONALES DE ANALITICA----------------------------------------------
+
+# RFA1: tablero de reputación del conductor
+@app.get("/conductores/{id}/tablero")
+def tablero_conductor(id: int, desde: date, hasta: date):
+    if id <= 0 or hasta <= desde:
+        raise HTTPException(status_code=422, detail="ID o rango de fechas inválido")
+
+    # Medianoche de Bogotá expresada en UTC
+    inicio = datetime(desde.year, desde.month, desde.day, 5, tzinfo=timezone.utc)
+    fin = datetime(hasta.year, hasta.month, hasta.day, 5, tzinfo=timezone.utc)
+
+    pipeline = [
+        {
+            "$match": {
+                "conductor.id_est": id,
+                "fecha_creacion": {"$gte": inicio, "$lt": fin},
+            }
+        },
+        {
+            "$facet": {
+                "resumen": [
+                    {
+                        "$group": {
+                            "_id": None,
+                            "promedio_general": {
+                                "$avg": {
+                                    "$cond": [
+                                        {"$eq": ["$estado", "PUBLICADA"]},
+                                        "$calificacion",
+                                        None,
+                                    ]
+                                }
+                            },
+                            "total_resenas": {"$sum": 1},
+                            "total_respondidas": {
+                                "$sum": {
+                                    "$cond": [
+                                        {"$eq": [{"$type": "$respuesta"}, "object"]},
+                                        1,
+                                        0,
+                                    ]
+                                }
+                            },
+                            "total_eliminadas": {
+                                "$sum": {
+                                    "$cond": [
+                                        {
+                                            "$in": [
+                                                "$estado",
+                                                ["ELIMINADA_PASAJERO", "ELIMINADA_CONDUCTOR"],
+                                            ]
+                                        },
+                                        1,
+                                        0,
+                                    ]
+                                }
+                            },
+                        }
+                    },
+                    {
+                        "$project": {
+                            "_id": 0,
+                            "promedio_general": {"$round": ["$promedio_general", 2]},
+                            "total_resenas": 1,
+                            "total_eliminadas": 1,
+                            "porcentaje_respondidas": {
+                                "$round": [
+                                    {
+                                        "$multiply": [
+                                            {"$divide": ["$total_respondidas", "$total_resenas"]},
+                                            100,
+                                        ]
+                                    },
+                                    2,
+                                ]
+                            },
+                        }
+                    },
+                ],
+                "evolucion": [
+                    {"$match": {"estado": "PUBLICADA"}},
+                    {
+                        "$group": {
+                            "_id": {
+                                "$dateToString": {
+                                    "format": "%Y-%m",
+                                    "date": "$fecha_creacion",
+                                    "timezone": "America/Bogota",
+                                }
+                            },
+                            "promedio": {"$avg": "$calificacion"},
+                            "total_resenas": {"$sum": 1},
+                        }
+                    },
+                    {"$sort": {"_id": 1}},
+                    {
+                        "$project": {
+                            "_id": 0,
+                            "mes": "$_id",
+                            "promedio": {"$round": ["$promedio", 2]},
+                            "total_resenas": 1,
+                        }
+                    },
+                ],
+            }
+        },
+        {
+            "$project": {
+                "resumen": {
+                    "$ifNull": [
+                        {"$arrayElemAt": ["$resumen", 0]},
+                        {
+                            "promedio_general": None,
+                            "total_resenas": 0,
+                            "total_eliminadas": 0,
+                            "porcentaje_respondidas": 0,
+                        },
+                    ]
+                },
+                "evolucion": 1,
+            }
+        },
+    ]
+
+    try:
+        return next(db.resenas.aggregate(pipeline))
+    except PyMongoError:
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo consultar el tablero del conductor",
+        )
