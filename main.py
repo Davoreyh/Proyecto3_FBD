@@ -264,6 +264,158 @@ def evolucion_conductor(id: int, anio: int):
             status_code=503,
             detail="No se pudo consultar la evolución del conductor",
         )
+        
+# RFC3: perfil comparativo de conductores por universidad
+@app.get("/reportes/conductores-por-universidad")
+def conductores_por_universidad(universidad: str):
+    universidad = universidad.strip()
+    if not universidad:
+        raise HTTPException(status_code=422, detail="Indica una universidad")
+
+    pipeline = [
+        {"$match": {"roles": "CONDUCTOR"}},
+        {
+            "$lookup": {
+                "from": "resenas",
+                "let": {"idConductor": "$_id"},
+                "pipeline": [
+                    {
+                        "$match": {
+                            "estado": "PUBLICADA",
+                            "$expr": {"$eq": ["$conductor.id_est", "$$idConductor"]},
+                        }
+                    },
+                    {
+                        "$group": {
+                            "_id": None,
+                            "suma_calificaciones": {"$sum": "$calificacion"},
+                            "total_resenas": {"$sum": 1},
+                            "total_respondidas": {
+                                "$sum": {
+                                    "$cond": [
+                                        {"$eq": [{"$type": "$respuesta"}, "object"]},
+                                        1,
+                                        0,
+                                    ]
+                                }
+                            },
+                        }
+                    },
+                ],
+                "as": "resumen",
+            }
+        },
+        {
+            "$set": {
+                "resumen": {
+                    "$ifNull": [
+                        {"$arrayElemAt": ["$resumen", 0]},
+                        {
+                            "suma_calificaciones": 0,
+                            "total_resenas": 0,
+                            "total_respondidas": 0,
+                        },
+                    ]
+                }
+            }
+        },
+        {
+            "$group": {
+                "_id": {"$ifNull": ["$zona_tarifaria", None]},
+                "suma_zonal": {"$sum": "$resumen.suma_calificaciones"},
+                "total_zonal": {"$sum": "$resumen.total_resenas"},
+                "conductores": {
+                    "$push": {
+                        "id_conductor": "$_id",
+                        "nombre": {"$concat": ["$nombre", " ", "$apellido"]},
+                        "universidad": "$universidad",
+                        "resumen": "$resumen",
+                    }
+                },
+            }
+        },
+        {"$unwind": "$conductores"},
+        {"$match": {"conductores.universidad": universidad}},
+        {
+            "$set": {
+                "promedio_conductor": {
+                    "$cond": [
+                        {"$gt": ["$conductores.resumen.total_resenas", 0]},
+                        {
+                            "$divide": [
+                                "$conductores.resumen.suma_calificaciones",
+                                "$conductores.resumen.total_resenas",
+                            ]
+                        },
+                        None,
+                    ]
+                },
+                "promedio_zonal": {
+                    "$cond": [
+                        {"$and": [
+                            {"$ne": ["$_id", None]},
+                            {"$gt": ["$total_zonal", 0]},
+                        ]},
+                        {"$divide": ["$suma_zonal", "$total_zonal"]},
+                        None,
+                    ]
+                },
+            }
+        },
+        {
+            "$project": {
+                "_id": 0,
+                "id_conductor": "$conductores.id_conductor",
+                "nombre": "$conductores.nombre",
+                "universidad": "$conductores.universidad",
+                "zona": "$_id",
+                "promedio": {"$round": ["$promedio_conductor", 2]},
+                "total_resenas": "$conductores.resumen.total_resenas",
+                "porcentaje_respondidas": {
+                    "$cond": [
+                        {"$gt": ["$conductores.resumen.total_resenas", 0]},
+                        {
+                            "$round": [
+                                {
+                                    "$multiply": [
+                                        {
+                                            "$divide": [
+                                                "$conductores.resumen.total_respondidas",
+                                                "$conductores.resumen.total_resenas",
+                                            ]
+                                        },
+                                        100,
+                                    ]
+                                },
+                                2,
+                            ]
+                        },
+                        None,
+                    ]
+                },
+                "promedio_zonal": {"$round": ["$promedio_zonal", 2]},
+                "debajo_del_promedio_zonal": {
+                    "$cond": [
+                        {"$and": [
+                            {"$ne": ["$promedio_conductor", None]},
+                            {"$ne": ["$promedio_zonal", None]},
+                        ]},
+                        {"$lt": ["$promedio_conductor", "$promedio_zonal"]},
+                        None,
+                    ]
+                },
+            }
+        },
+        {"$sort": {"promedio": -1, "nombre": 1, "id_conductor": 1}},
+    ]
+
+    try:
+        return list(db.usuarios.aggregate(pipeline))
+    except PyMongoError:
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo consultar el comparativo por universidad",
+        )
 
 
 #------------------------------------------REQUERIMIENTOS FUNCIONALES DE ANALITICA----------------------------------------------
