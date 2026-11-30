@@ -398,3 +398,111 @@ def tablero_conductor(id: int, desde: date, hasta: date):
             status_code=503,
             detail="No se pudo consultar el tablero del conductor",
         )
+        
+# RFA2: tablero de reputación del pasajero
+@app.get("/pasajeros/{id}/tablero")
+def tablero_pasajero(id: int, desde: date, hasta: date):
+    if not 0 < id < 2**63 or hasta <= desde:
+        raise HTTPException(status_code=422, detail="ID o rango de fechas inválido")
+
+    inicio = datetime(desde.year, desde.month, desde.day, 5, tzinfo=timezone.utc)
+    fin = datetime(hasta.year, hasta.month, hasta.day, 5, tzinfo=timezone.utc)
+
+    pipeline = [
+        {"$match": {"_id": id}},
+        {
+            "$lookup": {
+                "from": "resenas",
+                "let": {"pasajero": "$_id"},
+                "pipeline": [
+                    {
+                        "$match": {
+                            "fecha_creacion": {"$gte": inicio, "$lt": fin},
+                            "$expr": {"$eq": ["$pasajero.id_est", "$$pasajero"]},
+                        }
+                    },
+                    {
+                        "$group": {
+                            "_id": None,
+                            "total_resenas_escritas": {"$sum": 1},
+                            "promedio_otorgado": {"$avg": "$calificacion"},
+                            "total_resenas_respondidas": {
+                                "$sum": {
+                                    "$cond": [
+                                        {"$eq": [{"$type": "$respuesta"}, "object"]},
+                                        1,
+                                        0,
+                                    ]
+                                }
+                            },
+                        }
+                    },
+                ],
+                "as": "escritas",
+            }
+        },
+        {
+            "$lookup": {
+                "from": "calificaciones_pasajeros",
+                "let": {"pasajero": "$_id"},
+                "pipeline": [
+                    {
+                        "$match": {
+                            "fecha_creacion": {"$gte": inicio, "$lt": fin},
+                            "$expr": {"$eq": ["$pasajero.id_est", "$$pasajero"]},
+                        }
+                    },
+                    {
+                        "$group": {
+                            "_id": None,
+                            "promedio_recibido": {"$avg": "$calificacion"},
+                        }
+                    },
+                ],
+                "as": "recibidas",
+            }
+        },
+        {
+            "$project": {
+                "_id": 0,
+                "id_pasajero": "$_id",
+                "total_resenas_escritas": {
+                    "$ifNull": [
+                        {"$arrayElemAt": ["$escritas.total_resenas_escritas", 0]},
+                        0,
+                    ]
+                },
+                "promedio_otorgado": {
+                    "$round": [
+                        {"$ifNull": [{"$arrayElemAt": ["$escritas.promedio_otorgado", 0]}, None]},
+                        2,
+                    ]
+                },
+                "total_resenas_respondidas": {
+                    "$ifNull": [
+                        {"$arrayElemAt": ["$escritas.total_resenas_respondidas", 0]},
+                        0,
+                    ]
+                },
+                "promedio_recibido": {
+                    "$round": [
+                        {"$ifNull": [{"$arrayElemAt": ["$recibidas.promedio_recibido", 0]}, None]},
+                        2,
+                    ]
+                },
+            }
+        },
+    ]
+
+    try:
+        tablero = next(db.usuarios.aggregate(pipeline), None)
+    except PyMongoError:
+        raise HTTPException(
+            status_code=503,
+            detail="No se pudo consultar el tablero del pasajero",
+        )
+
+    if tablero is None:
+        raise HTTPException(status_code=404, detail="Usuario no encontrado")
+
+    return tablero
